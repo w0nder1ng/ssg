@@ -9,6 +9,7 @@ glob = "0.3.3"
 lexopt = "0.3.1"
 minijinja = { version = "2.14.0", features = ["loader"] }
 pulldown-cmark = "0.13.0"
+rand = { version = "0.10.0", default-features = false, features = ["thread_rng"] }
 serde = { version = "1.0.228", features = ["derive"] }
 sha2 = "0.10.9"
 syntect = { version = "5.3", default-features = false, features = [

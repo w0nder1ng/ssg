@@ -5,6 +5,7 @@ mod utils;
 use context::Context;
 use lexopt::{Arg, Parser};
 use markdown::Frontmatter;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use utils::{all_files, to_absolute};
@@ -148,6 +149,11 @@ fn build(in_dir: PathBuf, out_dir: PathBuf) {
     // empty_dir(&out_dir);
 
     let mut jinja = minijinja::Environment::new();
+    // jinja.add_function("asset", |name: String| Ok(name));
+    jinja.add_function("randint", |start: u32, end: u32| {
+        rand::rng().random_range(start..end)
+    });
+
     let templates = in_dir.join("templates");
     for ref file in all_files(&templates) {
         let filename = file.file_name().unwrap();
