@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+pub const SOURCES: &[&str] = &["png", "jpg", "heic"];
+pub const DESTS: &[&str] = &["avif", "webp", "jpg"];
+
 pub(crate) fn all_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
     glob::glob(dir.join("**/*").to_str().unwrap())
         .unwrap()

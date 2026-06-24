@@ -8,6 +8,7 @@ chrono = { version = "0.4.42", default-features = false, features = ["serde"] }
 glob = "0.3.3"
 lexopt = "0.3.1"
 minijinja = { version = "2.14.0", features = ["loader"] }
+notify = "8.2.0"
 pulldown-cmark = "0.13.0"
 rand = { version = "0.10.0", default-features = false, features = ["thread_rng"] }
 serde = { version = "1.0.228", features = ["derive"] }

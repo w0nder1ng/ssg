@@ -8,6 +8,7 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
 use crate::context::Context;
+use crate::utils::DESTS;
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Frontmatter {
@@ -46,7 +47,6 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         let next = self.inner.next()?;
-        // TODO: handle code block type and style code
         match next {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(code_type))) => {
                 let Some(Event::Text(text)) = self.inner.next() else {
@@ -56,22 +56,7 @@ where
                     panic!("code block has no end");
                 };
 
-                let html = if code_type.trim() == "" {
-                    text.replace("\n", "<br>")
-                } else {
-                    let mut html_generator = ClassedHTMLGenerator::new_with_class_style(
-                        SYNTAX.find_syntax_by_token(&code_type).unwrap(),
-                        &SYNTAX,
-                        ClassStyle::SpacedPrefixed { prefix: "z-" },
-                    );
-                    for line in LinesWithEndings::from(&text) {
-                        html_generator
-                            .parse_html_for_line_which_includes_newline(line)
-                            .unwrap();
-                    }
-                    html_generator.finalize()
-                };
-
+                let html = highlight(&text, &code_type);
                 Some(Event::InlineHtml(
                     format!("<pre class=\"z-code\"><code>{html}</code></pre>").into(),
                 ))
@@ -92,26 +77,49 @@ where
                 let without_suffix = &dest_url[..dest_url.rfind(".").unwrap()];
                 let original = self.ctx.get_blob(&dest_url).unwrap();
 
-                let mut picture = String::new();
-                picture.push_str("<picture>");
-                if let Some(avif) = self.ctx.get_blob(&format!("{without_suffix}.avif")) {
-                    picture.push_str(&format!(
-                        "<source srcset=\"/{avif}\" type=\"image/avif\" />"
-                    ));
-                }
-                if let Some(webp) = self.ctx.get_blob(&format!("{without_suffix}.webp")) {
-                    picture.push_str(&format!(
-                        "<source srcset=\"/{webp}\" type=\"image/webp\" />"
-                    ));
-                }
-                picture.push_str(&format!("<img src=\"/{original}\" alt=\"{title}\" />"));
-                picture.push_str("</picture>");
-
-                Some(Event::InlineHtml(picture.into()))
+                Some(Event::InlineHtml(
+                    make_picture(self.ctx, without_suffix, &original, &title).into(),
+                ))
             }
             next => Some(next),
         }
     }
+}
+
+fn highlight(code: &str, code_type: &str) -> String {
+    if code_type.trim() == "" {
+        code.replace("\n", "<br>")
+    } else {
+        let mut html_generator = ClassedHTMLGenerator::new_with_class_style(
+            SYNTAX.find_syntax_by_token(&code_type).unwrap(),
+            &SYNTAX,
+            ClassStyle::SpacedPrefixed { prefix: "z-" },
+        );
+        for line in LinesWithEndings::from(&code) {
+            html_generator
+                .parse_html_for_line_which_includes_newline(line)
+                .unwrap();
+        }
+        html_generator.finalize()
+    }
+}
+
+fn make_picture(ctx: &Context, name: &str, original: &str, title: &str) -> String {
+    let mut picture = String::new();
+    picture.push_str("<picture>");
+
+    for dest in DESTS {
+        if let Some(this_dest) = ctx.get_blob(&format!("{name}.{dest}")) {
+            picture.push_str(&format!(
+                "<source srcset=\"/{this_dest}\" type=\"image/{dest}\" />"
+            ));
+        }
+    }
+    // TODO: is this url right?
+    picture.push_str(&format!("<img src=\"/{original}\" alt=\"{title}\" />"));
+    picture.push_str("</picture>");
+
+    picture
 }
 
 pub(crate) fn get_frontmatter(markdown: &str) -> Result<(Frontmatter, &str), String> {

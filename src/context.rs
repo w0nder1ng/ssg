@@ -1,4 +1,4 @@
-use crate::{BuildConfig, utils::to_hex};
+use crate::{BuildConfig, utils::{SOURCES, to_hex}};
 use serde::Serialize;
 use sha2::Digest;
 use std::{
@@ -27,22 +27,24 @@ pub struct Context<'a> {
     current_prefix: Option<PathBuf>,
     added_files: InternalShared<Vec<PathBuf>>,
     blobs: HashMap<String, String>,
+    blobs_valid: HashMap<String, bool>,
 }
 impl<'a> Context<'a> {
     pub(crate) fn new(
         config: BuildConfig,
         jinja: minijinja::Environment<'a>,
-        out_dir: PathBuf,
-        in_dir: PathBuf,
+        out_dir: &Path,
+        in_dir: &Path,
     ) -> Self {
         Self {
             config,
             jinja,
-            out_dir,
-            in_dir,
+            out_dir: out_dir.into(),
+            in_dir: in_dir.into(),
             current_prefix: None,
             added_files: InternalShared::new(Vec::new()),
             blobs: HashMap::new(),
+            blobs_valid: HashMap::new(),
         }
     }
     pub(crate) fn relative(&self, path: &Path) -> PathBuf {
@@ -70,8 +72,13 @@ impl<'a> Context<'a> {
         let as_hex = to_hex(hash);
         let title = format!("blobs/{as_hex}/{path}");
 
-        self.create_parent(&title);
-        self.write_output(&title, &contents);
+        if std::fs::exists(self.out_dir.join(&title)).unwrap() {
+            self.blobs_valid.insert(path.into(), true);
+        } else {
+            self.create_parent(&title);
+            self.write_output(&title, &contents);
+            self.blobs_valid.insert(path.into(), false);
+        }
 
         self.blobs.insert(path.into(), title);
     }
@@ -81,15 +88,15 @@ impl<'a> Context<'a> {
     }
 
     pub(crate) fn encode_images(&mut self) {
-        let suffixes = ["png", "avif", "webp"];
+        dbg!(&self.blobs_valid);
         let mut new_files = Vec::new();
-        for file in self.blobs.values() {
+        for (path, file) in self.blobs.iter() {
             let (_, name) = file.rsplit_once("/").unwrap_or(("", file));
 
-            if suffixes.iter().any(|s| name.ends_with(s)) {
+            if SOURCES.iter().any(|s| name.ends_with(s)) {
                 let (name, suffix) = name.split_once(".").unwrap();
-                for new_suffix in suffixes {
-                    if new_suffix != suffix {
+                for new_suffix in &self.config.transcode {
+                    if new_suffix != suffix && !self.blobs_valid.get(path).unwrap() {
                         let cmd = Command::new("magick")
                             .arg(self.out_dir.join(file))
                             .args(["-quality", "70%"])
@@ -100,12 +107,15 @@ impl<'a> Context<'a> {
                             .unwrap();
 
                         new_files.push((format!("{name}.{new_suffix}"), cmd));
+                    } else {
+                        println!("cache hit for {name}");
                     }
                 }
             }
         }
 
         for (name, proc) in new_files {
+            dbg!(&name);
             let done = proc.wait_with_output().unwrap();
             if !done.status.success() {
                 panic!("failed to run imagemagick to get {name}");

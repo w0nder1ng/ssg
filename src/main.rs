@@ -5,17 +5,32 @@ mod utils;
 use context::Context;
 use lexopt::{Arg, Parser};
 use markdown::Frontmatter;
+use notify::event::ModifyKind;
+use notify::{Event, EventKind, RecursiveMode, Result, Watcher};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::time::Instant;
+use std::{path::Path, process::Command};
 use utils::{all_files, to_absolute};
+
+use crate::utils::DESTS;
+
+fn get_default_transcode() -> Vec<String> {
+    DESTS.iter().map(|s| s.to_string()).collect()
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 struct BuildConfig {
     base_url: String,
+    #[serde(default)]
     minify_html: bool,
     author: String,
-    mode: Option<String>,
+    #[serde(default = "get_default_transcode")]
+    transcode: Vec<String>,
+    #[serde(default)]
+    mode: String,
 }
 
 #[derive(Serialize)]
@@ -39,7 +54,7 @@ fn make_rss(posts: &[Frontmatter]) -> String {
 }
 
 fn should_render(ctx: &Context, front: &Frontmatter) -> bool {
-    ctx.config.mode.as_deref() == Some("serve") || front.draft != Some(true)
+    ctx.config.mode == "serve" || front.draft != Some(true)
 }
 
 fn get_others(ctx: &Context, index: &Path) -> Vec<Frontmatter> {
@@ -139,15 +154,21 @@ fn make_index(path: &Path, contents: &[u8], ctx: &Context) {
     .unwrap();
 }
 
-fn build(in_dir: PathBuf, out_dir: PathBuf) {
-    let mut config: BuildConfig =
+fn add_templates(env: &mut minijinja::Environment, templates: &Path) {
+    for ref file in all_files(&templates) {
+        let filename = file.file_name().unwrap();
+        env.add_template_owned(
+            filename.to_str().unwrap().to_string(),
+            String::from_utf8(std::fs::read(file).unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn get_context<'a>(in_dir: &Path, out_dir: &Path) -> Context<'a> {
+    let config: BuildConfig =
         toml::from_str(&std::fs::read_to_string(in_dir.join("config.toml")).unwrap()).unwrap();
-    config.mode = Some("build".to_owned());
     dbg!(&config);
-
-    // TODO: what actually needs to be removed?
-    // empty_dir(&out_dir);
-
     let mut jinja = minijinja::Environment::new();
     // jinja.add_function("asset", |name: String| Ok(name));
     jinja.add_function("randint", |start: u32, end: u32| {
@@ -155,18 +176,18 @@ fn build(in_dir: PathBuf, out_dir: PathBuf) {
     });
 
     let templates = in_dir.join("templates");
-    for ref file in all_files(&templates) {
-        let filename = file.file_name().unwrap();
-        jinja
-            .add_template_owned(
-                filename.to_str().unwrap().to_string(),
-                String::from_utf8(std::fs::read(file).unwrap()).unwrap(),
-            )
-            .unwrap();
-    }
+    add_templates(&mut jinja, &templates);
 
-    let mut ctx = Context::new(config, jinja, out_dir, in_dir);
+    Context::new(config, jinja, out_dir, in_dir)
+}
 
+fn build_cmd(in_dir: &Path, out_dir: &Path) {
+    let mut ctx = get_context(in_dir, out_dir);
+    ctx.config.mode = "build".to_owned();
+    build(&mut ctx);
+}
+
+fn build(ctx: &mut Context) {
     let content = ctx.in_dir.join("content");
     let static_files = ctx.in_dir.join("static");
 
@@ -210,6 +231,53 @@ fn build(in_dir: PathBuf, out_dir: PathBuf) {
     }
 }
 
+fn serve_cmd(in_dir: &Path, out_dir: &Path) {
+    eprintln!("serving from {out_dir:?}...");
+    let (tx, rx) = mpsc::channel::<Result<Event>>();
+    let mut watcher = notify::recommended_watcher(tx).unwrap();
+
+    watcher.watch(&in_dir, RecursiveMode::Recursive).unwrap();
+    let mut cmd = Command::new("python3")
+        .arg("-m")
+        .arg("http.server")
+        .arg("-d")
+        .arg(out_dir)
+        .arg("8000")
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut ctx = get_context(in_dir, out_dir);
+    ctx.config.mode = "serve".to_owned();
+
+    for res in rx {
+        match cmd.try_wait().unwrap() {
+            Some(code) => panic!("python unexpectedly exited with code {code}"),
+            None => (),
+        }
+
+        let event = res.unwrap();
+        match event.kind {
+            EventKind::Create(_)
+            | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_))
+            | EventKind::Remove(_) => {
+                if !event.paths.iter().any(|p| p.starts_with(out_dir)) {
+                    println!("event triggered rebuild: {event:?}");
+                    let start = Instant::now();
+
+                    // templates might have changed since last run
+                    add_templates(&mut ctx.jinja, &in_dir.join("templates"));
+                    build(&mut ctx);
+                    let end = Instant::now();
+                    println!("rebuilt in {}ms", end.duration_since(start).as_millis());
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
 fn main() {
     let usage = "usage: ./ssg (build|serve) [in_dir] [out_dir]";
     let mut argv = Parser::from_env();
@@ -231,7 +299,8 @@ fn main() {
     };
 
     match verb.as_encoded_bytes() {
-        b"build" => build(in_dir, out_dir),
+        b"build" => build_cmd(&in_dir, &out_dir),
+        b"serve" => serve_cmd(&in_dir, &out_dir),
         _ => panic!("{usage}"),
     };
 }
