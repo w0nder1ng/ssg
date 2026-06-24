@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 chrono = { version = "0.4.42", default-features = false, features = ["serde"] }
 glob = "0.3.3"
+rusqlite = { version = "0.34", features = ["bundled"] }
 lexopt = "0.3.1"
 minijinja = { version = "2.14.0", features = ["loader"] }
 notify = "8.2.0"

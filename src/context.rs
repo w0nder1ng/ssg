@@ -1,4 +1,7 @@
-use crate::{BuildConfig, utils::{SOURCES, to_hex}};
+use crate::{
+    BuildConfig,
+    utils::{SOURCES, to_hex},
+};
 use serde::Serialize;
 use sha2::Digest;
 use std::{
@@ -27,8 +30,15 @@ pub struct Context<'a> {
     current_prefix: Option<PathBuf>,
     added_files: InternalShared<Vec<PathBuf>>,
     blobs: HashMap<String, String>,
-    blobs_valid: HashMap<String, bool>,
+    source_hashes: HashMap<String, String>,
+    cache_db: rusqlite::Connection,
 }
+
+fn transcode_output_key(path: &str, new_suffix: &str) -> String {
+    let stem = path.rsplit_once(".").map(|(s, _)| s).unwrap_or(path);
+    format!("{stem}.{new_suffix}")
+}
+
 impl<'a> Context<'a> {
     pub(crate) fn new(
         config: BuildConfig,
@@ -36,6 +46,22 @@ impl<'a> Context<'a> {
         out_dir: &Path,
         in_dir: &Path,
     ) -> Self {
+        let db_path = out_dir.join(".ssg_cache.db");
+        let cache_db =
+            rusqlite::Connection::open(&db_path).expect("failed to open sqlite cache db");
+        cache_db
+            .execute(
+                "CREATE TABLE IF NOT EXISTS transcode_cache (
+                    source_path TEXT NOT NULL,
+                    source_hash TEXT NOT NULL,
+                    suffix TEXT NOT NULL,
+                    output_hash TEXT NOT NULL,
+                    PRIMARY KEY (source_path, suffix)
+                )",
+                [],
+            )
+            .expect("failed to create transcode_cache table");
+
         Self {
             config,
             jinja,
@@ -44,7 +70,8 @@ impl<'a> Context<'a> {
             current_prefix: None,
             added_files: InternalShared::new(Vec::new()),
             blobs: HashMap::new(),
-            blobs_valid: HashMap::new(),
+            source_hashes: HashMap::new(),
+            cache_db,
         }
     }
     pub(crate) fn relative(&self, path: &Path) -> PathBuf {
@@ -72,12 +99,11 @@ impl<'a> Context<'a> {
         let as_hex = to_hex(hash);
         let title = format!("blobs/{as_hex}/{path}");
 
-        if std::fs::exists(self.out_dir.join(&title)).unwrap() {
-            self.blobs_valid.insert(path.into(), true);
-        } else {
+        self.source_hashes.insert(path.into(), as_hex);
+
+        if !std::fs::exists(self.out_dir.join(&title)).unwrap() {
             self.create_parent(&title);
             self.write_output(&title, &contents);
-            self.blobs_valid.insert(path.into(), false);
         }
 
         self.blobs.insert(path.into(), title);
@@ -87,16 +113,50 @@ impl<'a> Context<'a> {
         self.blobs.get(path).map(|s| s.as_str())
     }
 
+    fn get_cached_transcode(
+        &self,
+        source_path: &str,
+        suffix: &str,
+        source_hash: &str,
+        output_name: &str,
+    ) -> Option<String> {
+        let output_hash: String = self
+            .cache_db
+            .query_row(
+                "SELECT output_hash FROM transcode_cache WHERE source_path = ?1 AND suffix = ?2 AND source_hash = ?3",
+                rusqlite::params![source_path, suffix, source_hash],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let outfile = format!("blobs/{output_hash}/{output_name}");
+        if std::fs::exists(self.out_dir.join(&outfile)).unwrap() {
+            Some(outfile)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn encode_images(&mut self) {
-        dbg!(&self.blobs_valid);
-        let mut new_files = Vec::new();
+        self.blobs.retain(|k, _| self.source_hashes.contains_key(k));
+        let mut pending = Vec::new();
+        let mut cache_hits = Vec::new();
         for (path, file) in self.blobs.iter() {
+            let source_hash = self.source_hashes.get(path).unwrap();
             let (_, name) = file.rsplit_once("/").unwrap_or(("", file));
 
             if SOURCES.iter().any(|s| name.ends_with(s)) {
-                let (name, suffix) = name.split_once(".").unwrap();
+                let (name, suffix) = name.rsplit_once(".").unwrap();
                 for new_suffix in &self.config.transcode {
-                    if new_suffix != suffix && !self.blobs_valid.get(path).unwrap() {
+                    if new_suffix == suffix {
+                        continue;
+                    }
+                    let output_name = transcode_output_key(path, new_suffix);
+                    if let Some(outfile) =
+                        self.get_cached_transcode(path, new_suffix, source_hash, &output_name)
+                    {
+                        cache_hits.push((output_name, outfile));
+                        println!("cache hit for {name}.{new_suffix}");
+                    } else {
                         let cmd = Command::new("magick")
                             .arg(self.out_dir.join(file))
                             .args(["-quality", "70%"])
@@ -106,26 +166,39 @@ impl<'a> Context<'a> {
                             .spawn()
                             .unwrap();
 
-                        new_files.push((format!("{name}.{new_suffix}"), cmd));
-                    } else {
-                        println!("cache hit for {name}");
+                        pending.push((output_name, path.clone(), source_hash.clone(), cmd));
                     }
                 }
             }
         }
 
-        for (name, proc) in new_files {
-            dbg!(&name);
+        for (output_name, outfile) in cache_hits {
+            self.blobs.insert(output_name, outfile);
+        }
+
+        for (output_name, source_path, source_hash, proc) in pending {
             let done = proc.wait_with_output().unwrap();
             if !done.status.success() {
-                panic!("failed to run imagemagick to get {name}");
+                panic!("failed to run imagemagick to get {output_name}");
             }
             let out = done.stdout;
             let hash = to_hex(sha2::Sha256::digest(&out));
-            let outfile = format!("blobs/{hash}/{name}");
+            let outfile = format!("blobs/{hash}/{output_name}");
             self.create_parent(&outfile);
             std::fs::write(self.out_dir.join(&outfile), &out).unwrap();
-            self.blobs.insert(name, outfile);
+            self.blobs.insert(output_name.clone(), outfile);
+
+            let (_, suffix) = output_name.rsplit_once(".").unwrap();
+            self.cache_db
+                .execute(
+                    "INSERT INTO transcode_cache (source_path, source_hash, suffix, output_hash)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(source_path, suffix) DO UPDATE SET
+                        source_hash = excluded.source_hash,
+                        output_hash = excluded.output_hash",
+                    rusqlite::params![source_path, source_hash, suffix, hash],
+                )
+                .unwrap();
         }
     }
 

@@ -10,13 +10,18 @@ pub(crate) fn all_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
 }
 
 pub(crate) fn empty_dir(dir: &Path) {
-    for path in glob::glob(dir.join("*").to_str().unwrap()).unwrap() {
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+    for path in glob::glob_with(dir.join("**/*").to_str().unwrap(), options).unwrap() {
         let path = path.unwrap();
-        if path.is_dir() {
-            std::fs::remove_dir_all(path).unwrap();
+        let _ = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
         } else {
-            std::fs::remove_file(path).unwrap();
-        }
+            std::fs::remove_file(&path)
+        };
     }
 }
 

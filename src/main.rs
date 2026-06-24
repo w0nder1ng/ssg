@@ -9,6 +9,7 @@ use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Result, Watcher};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -155,7 +156,7 @@ fn make_index(path: &Path, contents: &[u8], ctx: &Context) {
 }
 
 fn add_templates(env: &mut minijinja::Environment, templates: &Path) {
-    for ref file in all_files(&templates) {
+    for ref file in all_files(templates) {
         let filename = file.file_name().unwrap();
         env.add_template_owned(
             filename.to_str().unwrap().to_string(),
@@ -212,15 +213,15 @@ fn build(ctx: &mut Context) {
         let contents = std::fs::read(file).unwrap();
 
         if name == "_index.md" {
-            make_index(file, &contents, &ctx);
+            make_index(file, &contents, ctx);
         } else if name == "atom.xml" {
             ctx.create_parent(relative);
-            let posts = get_others(&ctx, file);
+            let posts = get_others(ctx, file);
             ctx.write_output(relative, make_rss(&posts).as_ref());
         } else {
             match ext {
-                "md" => make_post(file, &contents, &ctx),
-                "html" => make_html(file, &contents, &ctx),
+                "md" => make_post(file, &contents, ctx),
+                "html" => make_html(file, &contents, ctx),
                 _ => {
                     println!("unknown extension {ext} at {relative:?}");
                     ctx.create_parent(relative);
@@ -236,45 +237,59 @@ fn serve_cmd(in_dir: &Path, out_dir: &Path) {
     let (tx, rx) = mpsc::channel::<Result<Event>>();
     let mut watcher = notify::recommended_watcher(tx).unwrap();
 
-    watcher.watch(&in_dir, RecursiveMode::Recursive).unwrap();
+    watcher.watch(in_dir, RecursiveMode::Recursive).unwrap();
     let mut cmd = Command::new("python3")
         .arg("-m")
         .arg("http.server")
         .arg("-d")
         .arg(out_dir)
         .arg("8000")
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
 
     let mut ctx = get_context(in_dir, out_dir);
     ctx.config.mode = "serve".to_owned();
+    build(&mut ctx);
 
     for res in rx {
-        match cmd.try_wait().unwrap() {
-            Some(code) => panic!("python unexpectedly exited with code {code}"),
-            None => (),
+        if let Some(code) = cmd.try_wait().unwrap() {
+            let mut stderr = String::new();
+            let _ = cmd.stderr.unwrap().read_to_string(&mut stderr);
+            panic!("python unexpectedly exited with code {code}; stderr {stderr}");
         }
 
         let event = res.unwrap();
         match event.kind {
             EventKind::Create(_)
             | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_))
-            | EventKind::Remove(_) => {
-                if !event.paths.iter().any(|p| p.starts_with(out_dir)) {
-                    println!("event triggered rebuild: {event:?}");
-                    let start = Instant::now();
+            | EventKind::Remove(_)
+                if !event.paths.iter().any(|p| p.starts_with(out_dir)) =>
+            {
+                println!("event triggered rebuild: {event:?}");
+                let start = Instant::now();
 
-                    // templates might have changed since last run
-                    add_templates(&mut ctx.jinja, &in_dir.join("templates"));
-                    build(&mut ctx);
-                    let end = Instant::now();
-                    println!("rebuilt in {}ms", end.duration_since(start).as_millis());
-                }
+                // templates might have changed since last run
+                add_templates(&mut ctx.jinja, &in_dir.join("templates"));
+                build(&mut ctx);
+                let end = Instant::now();
+                println!("rebuilt in {}ms", end.duration_since(start).as_millis());
             }
             _ => (),
         }
+    }
+}
+
+fn check_paths(in_dir: &Path, out_dir: &Path) {
+    if !in_dir.is_dir() {
+        panic!("in_dir is not a directory: {in_dir:?}");
+    }
+    if !in_dir.join("config.toml").is_file() {
+        panic!("config.toml not found in in_dir: {in_dir:?}");
+    }
+    if out_dir.exists() && !out_dir.is_dir() {
+        panic!("out_dir exists but is not a directory: {out_dir:?}");
     }
 }
 
@@ -297,6 +312,8 @@ fn main() {
         None => in_dir.join("public"),
         _ => panic!("{usage}"),
     };
+
+    check_paths(&in_dir, &out_dir);
 
     match verb.as_encoded_bytes() {
         b"build" => build_cmd(&in_dir, &out_dir),

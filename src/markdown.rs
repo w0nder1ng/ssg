@@ -74,11 +74,14 @@ where
                     panic!("no image end tag following image")
                 };
 
-                let without_suffix = &dest_url[..dest_url.rfind(".").unwrap()];
+                let without_suffix = dest_url
+                    .rsplit_once(".")
+                    .map(|(stem, _)| stem)
+                    .unwrap_or(&dest_url);
                 let original = self.ctx.get_blob(&dest_url).unwrap();
 
                 Some(Event::InlineHtml(
-                    make_picture(self.ctx, without_suffix, &original, &title).into(),
+                    make_picture(self.ctx, without_suffix, original, &title).into(),
                 ))
             }
             next => Some(next),
@@ -91,11 +94,11 @@ fn highlight(code: &str, code_type: &str) -> String {
         code.replace("\n", "<br>")
     } else {
         let mut html_generator = ClassedHTMLGenerator::new_with_class_style(
-            SYNTAX.find_syntax_by_token(&code_type).unwrap(),
+            SYNTAX.find_syntax_by_token(code_type).unwrap(),
             &SYNTAX,
             ClassStyle::SpacedPrefixed { prefix: "z-" },
         );
-        for line in LinesWithEndings::from(&code) {
+        for line in LinesWithEndings::from(code) {
             html_generator
                 .parse_html_for_line_which_includes_newline(line)
                 .unwrap();
@@ -116,10 +119,27 @@ fn make_picture(ctx: &Context, name: &str, original: &str, title: &str) -> Strin
         }
     }
     // TODO: is this url right?
-    picture.push_str(&format!("<img src=\"/{original}\" alt=\"{title}\" />"));
+    picture.push_str(&format!(
+        "<img src=\"/{original}\" alt=\"{}\" />",
+        html_escape(title)
+    ));
     picture.push_str("</picture>");
 
     picture
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub(crate) fn get_frontmatter(markdown: &str) -> Result<(Frontmatter, &str), String> {
