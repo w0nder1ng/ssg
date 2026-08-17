@@ -159,7 +159,7 @@ impl<'a> Context<'a> {
                     } else {
                         let cmd = Command::new("magick")
                             .arg(self.out_dir.join(file))
-                            .args(["-quality", "70%"])
+                            .args(["-quality", "70%", "-strip"])
                             .arg(format!("{new_suffix}:-"))
                             .stderr(Stdio::null())
                             .stdout(Stdio::piped())
